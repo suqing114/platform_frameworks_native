@@ -17,6 +17,9 @@
 #define ATRACE_TAG ATRACE_TAG_GRAPHICS
 #include "BlurFilter.h"
 #include <SkBlendMode.h>
+#include <android-base/properties.h>
+#include <algorithm>
+#include <cstdlib>
 #include <SkCanvas.h>
 #include <SkPaint.h>
 #include <SkRRect.h>
@@ -45,6 +48,90 @@ const SkString kEffectSource_BlurFilter_MixEffect(R"(
     }
 )");
 
+// MikuUI frosted-glass treatment for background blur. Written for MikuUI (Apache-2.0); it is not
+// derived from any vendor shader. Steps, all on unpremultiplied colour:
+//   1. saturation scale around Rec.709 luma
+//   2. pull luma towards a target level (keeps hue/chroma, lifts darks, tames brights)
+//   3. limit the peak channel (= HSV value) into [valueMin, valueMax] by uniform scaling
+//   4. small triangular dither from two R2 low-discrepancy samples to hide 8-bit banding
+const SkString kEffectSource_BlurFilter_GlassEffect(R"(
+    uniform shader glassInput;
+    uniform float strength;
+    uniform float saturation;
+    uniform float lumaTarget;
+    uniform float lumaPull;
+    uniform float valueMin;
+    uniform float valueMax;
+    uniform float ditherAmp;
+
+    half4 main(float2 xy) {
+        half4 src = glassInput.eval(xy);
+        float a = max(float(src.a), 0.0001);
+        float3 c = float3(src.rgb) / a;
+
+        float y = dot(c, float3(0.2126, 0.7152, 0.0722));
+        float3 g = mix(float3(y), c, saturation);
+        g += (lumaTarget - y) * lumaPull;
+        g = max(g, float3(0.0));
+
+        float peak = max(max(g.r, g.g), g.b);
+        float limited = max(peak, valueMin);
+        if (valueMax < 1.0) {
+            limited = min(limited, valueMax);
+        }
+        g = (peak > 0.0001) ? g * (limited / peak) : float3(limited);
+
+        float2 p = floor(xy);
+        float r1 = fract(dot(p, float2(0.7548776662, 0.5698402910)));
+        float r2 = fract(dot(p + float2(37.0, 17.0), float2(0.5698402910, 0.7548776662)));
+        g += (r1 + r2 - 1.0) * ditherAmp;
+
+        c = mix(c, max(g, float3(0.0)), strength);
+        return half4(half3(c * a), src.a);
+    }
+)");
+
+static float readGlassFloat(const char* name, float fallback, float lo, float hi) {
+    const std::string value = android::base::GetProperty(name, "");
+    if (value.empty()) return fallback;
+    char* end = nullptr;
+    const float parsed = std::strtof(value.c_str(), &end);
+    if (end == value.c_str()) return fallback;
+    return std::clamp(parsed, lo, hi);
+}
+
+BlurFilter::GlassParams BlurFilter::loadGlassParams() {
+    GlassParams p;
+    p.enabled = android::base::GetBoolProperty("debug.renderengine.glass.enable", p.enabled);
+    p.saturation = readGlassFloat("debug.renderengine.glass.saturation", p.saturation, 0.0f, 2.0f);
+    p.lumaTarget = readGlassFloat("debug.renderengine.glass.luma_target", p.lumaTarget, 0.0f, 1.0f);
+    p.lumaPull = readGlassFloat("debug.renderengine.glass.luma_pull", p.lumaPull, 0.0f, 1.0f);
+    p.valueMin = readGlassFloat("debug.renderengine.glass.value_min", p.valueMin, 0.0f, 1.0f);
+    p.valueMax = readGlassFloat("debug.renderengine.glass.value_max", p.valueMax, 0.0f, 1.0f);
+    p.dither = readGlassFloat("debug.renderengine.glass.dither", p.dither, 0.0f, 0.05f);
+    if (p.valueMin > p.valueMax) p.valueMin = p.valueMax;
+    ALOGI("MikuGlass: enabled=%d sat=%.3f lumaTarget=%.3f lumaPull=%.3f value=[%.3f,%.3f] "
+          "dither=%.4f",
+          p.enabled, p.saturation, p.lumaTarget, p.lumaPull, p.valueMin, p.valueMax, p.dither);
+    return p;
+}
+
+sk_sp<SkShader> BlurFilter::applyGlass(sk_sp<SkShader> input, float strength) const {
+    if (!mGlass.enabled || !mGlassEffect || !input || strength <= 0.0f) {
+        return input;
+    }
+    SkRuntimeShaderBuilder builder(mGlassEffect);
+    builder.child("glassInput") = std::move(input);
+    builder.uniform("strength") = std::min(strength, 1.0f);
+    builder.uniform("saturation") = mGlass.saturation;
+    builder.uniform("lumaTarget") = mGlass.lumaTarget;
+    builder.uniform("lumaPull") = mGlass.lumaPull;
+    builder.uniform("valueMin") = mGlass.valueMin;
+    builder.uniform("valueMax") = mGlass.valueMax;
+    builder.uniform("ditherAmp") = mGlass.dither;
+    return builder.makeShader();
+}
+
 static SkMatrix getShaderTransform(const SkCanvas* canvas, const SkRect& blurRect,
                                    const float scale, const float zoomScale) {
     // 1. Apply the blur shader matrix, which scales up the blurred surface to its real size
@@ -71,7 +158,9 @@ static SkMatrix getShaderTransform(const SkCanvas* canvas, const SkRect& blurRec
 
 BlurFilter::BlurFilter(RuntimeEffectManager& effectManager, const float maxCrossFadeRadius)
       : mMaxCrossFadeRadius(maxCrossFadeRadius),
-        mMixEffect(effectManager.mKnownEffects[kBlurFilter_MixEffect]) {}
+        mMixEffect(effectManager.mKnownEffects[kBlurFilter_MixEffect]),
+        mGlass(loadGlassParams()),
+        mGlassEffect(effectManager.mKnownEffects[kBlurFilter_GlassEffect]) {}
 
 float BlurFilter::getMaxCrossFadeRadius() const {
     return mMaxCrossFadeRadius;
@@ -117,9 +206,10 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
 
         blurBuilder.uniform("mixFactor") = blurRadius / mMaxCrossFadeRadius;
 
-        paint.setShader(blurBuilder.makeShader());
+        // Fade the glass treatment in together with the blur so tiny radii stay neutral.
+        paint.setShader(applyGlass(blurBuilder.makeShader(), blurRadius / mMaxCrossFadeRadius));
     } else {
-        paint.setShader(blurShader);
+        paint.setShader(applyGlass(blurShader, 1.0f));
     }
 
     if (effectRegion.isRect()) {

@@ -78,6 +78,23 @@ private:
 
     // Optional blend used for crossfade only if mMaxCrossFadeRadius > 0
     const sk_sp<SkRuntimeEffect> mMixEffect;
+
+    // MikuUI: "frosted glass" post-processing applied to every background blur region.
+    // Values are read once from debug.renderengine.glass.* when RenderEngine starts.
+    struct GlassParams {
+        bool enabled = true;
+        float saturation = 1.20f; // 1.0 keeps chroma unchanged
+        float lumaTarget = 0.55f; // luma the blurred backdrop is pulled towards
+        float lumaPull = 0.10f;   // 0..1 strength of that pull
+        float valueMin = 0.10f;   // lower bound for max(r, g, b)
+        float valueMax = 0.92f;   // upper bound for max(r, g, b); >= 1.0 disables it
+        float dither = 1.0f / 255.0f; // peak amplitude of the triangular dither
+    };
+    static GlassParams loadGlassParams();
+    sk_sp<SkShader> applyGlass(sk_sp<SkShader> input, float strength) const;
+
+    const GlassParams mGlass;
+    const sk_sp<SkRuntimeEffect> mGlassEffect;
 };
 
 } // namespace skia
