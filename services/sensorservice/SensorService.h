@@ -213,6 +213,24 @@ public:
     // Returns true if a sensor should be throttled according to our rate-throttling rules.
     static bool isSensorInCappedSet(int sensorType);
 
+    // MikuUI shake guard. For a short window after an app comes to the foreground, the motion
+    // sensor data it receives is frozen (accelerometer, gravity, rotation vectors, orientation)
+    // or reported as still (gyroscope, linear acceleration), so "shake / twist to open" splash
+    // ads cannot fire. Enabling a motion sensor inside the window restarts it. After the window
+    // a short release phase glides the frozen values back to the real ones.
+    // system_server decides which uid and for how long; only app uids are ever affected.
+    enum MikuShakeGuardPhase {
+        MIKU_SHAKE_GUARD_NONE = 0,
+        MIKU_SHAKE_GUARD_ACTIVE,
+        MIKU_SHAKE_GUARD_RELEASE,
+    };
+    void startMikuShakeGuard(uid_t uid, nsecs_t durationNs) ANDROID_API;
+    void clearMikuShakeGuard() ANDROID_API;
+    void extendMikuShakeGuard(uid_t uid);
+    // Phase for the uid now; *deadline is the end of its active window (identifies the window).
+    MikuShakeGuardPhase getMikuShakeGuardPhase(uid_t uid, nsecs_t* deadline);
+    static bool isMikuShakeGuardSensorType(int32_t type);
+
     virtual status_t shellCommand(int in, int out, int err, Vector<String16>& args);
 
 private:
@@ -709,6 +727,18 @@ private:
     // Stores the handle of the dynamic_meta sensor to send clean up event once
     // HAL crashes.
     std::optional<int> mDynamicMetaSensorHandle;
+
+    // MikuUI shake guard, per uid (CLOCK_BOOTTIME). mMikuShakeGuardLatest is the latest end of
+    // all entries incl. release (0 when empty), so the event path skips the lock when idle.
+    struct MikuShakeGuardEntry {
+        nsecs_t start;
+        nsecs_t deadline;
+        nsecs_t duration;
+    };
+    std::mutex mMikuShakeGuardLock;
+    std::unordered_map<uid_t, MikuShakeGuardEntry> mMikuShakeGuards;
+    std::atomic<nsecs_t> mMikuShakeGuardLatest{0};
+    void updateMikuShakeGuardLatestLocked(nsecs_t now);
 };
 
 } // namespace android

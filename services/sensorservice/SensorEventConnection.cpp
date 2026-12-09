@@ -15,7 +15,10 @@
  */
 
 #include <log/log.h>
+#include <math.h>
 #include <sys/socket.h>
+
+#include <algorithm>
 #include <utils/threads.h>
 
 #include <android/util/ProtoOutputStream.h>
@@ -323,6 +326,15 @@ status_t SensorService::SensorEventConnection::sendEvents(
 
     int count = 0;
     Mutex::Autolock _l(mConnectionLock);
+    // MikuUI shake guard: only the scratch path below is filtered. The other path carries
+    // runtime (virtual device) sensors and the last on-change event, never motion sensors.
+    nsecs_t mikuGuardDeadline = 0;
+    const SensorService::MikuShakeGuardPhase mikuGuardPhase =
+            mService->getMikuShakeGuardPhase(mUid, &mikuGuardDeadline);
+    if (mikuGuardPhase == SensorService::MIKU_SHAKE_GUARD_NONE &&
+            !mMikuShakeGuardStates.empty()) {
+        mMikuShakeGuardStates.clear();
+    }
     if (scratch) {
         size_t i=0;
         while (i<numEvents) {
@@ -375,6 +387,10 @@ status_t SensorService::SensorEventConnection::sendEvents(
                     // the AppOp.
                     if (hasSensorAccess() && noteOpIfRequired(buffer[i])) {
                         scratch[count++] = buffer[i];
+                        if (mikuGuardPhase != SensorService::MIKU_SHAKE_GUARD_NONE) {
+                            applyMikuShakeGuardLocked(&scratch[count - 1], mikuGuardPhase,
+                                                      mikuGuardDeadline);
+                        }
                     }
                 }
                 i++;
@@ -1009,5 +1025,133 @@ void SensorService::SensorEventConnection::onSensorAccessChanged(bool hasAccess)
     }
 }
 
-} // namespace android
+// MikuUI shake guard.
+// Active window: rate sensors (gyroscope, linear acceleration) report a still device;
+// orientation-like sensors (accelerometer, gravity, rotation vectors, orientation) are frozen at
+// the first sample of the window, so neither a shake nor a slow twist reaches the app. A frozen
+// acceleration is scaled to 1 g in case the first sample was caught mid-shake.
+// Release phase: rate sensors pass; frozen values glide to the real ones (time constant 0.3 s),
+// so the end of the window does not look like a sudden movement.
+void SensorService::SensorEventConnection::applyMikuShakeGuardLocked(
+        sensors_event_t* event, SensorService::MikuShakeGuardPhase phase, nsecs_t deadline) {
+    const int32_t type = event->type;
+    if (!SensorService::isMikuShakeGuardSensorType(type)) {
+        return;
+    }
+    const bool active = phase == SensorService::MIKU_SHAKE_GUARD_ACTIVE;
+    if (active && mMikuShakeGuardLoggedDeadline != deadline) {
+        mMikuShakeGuardLoggedDeadline = deadline;
+        ALOGI("MikuShakeGuard: filtering motion sensors for %s (uid %d)", mPackageName.c_str(),
+              mUid);
+    }
 
+    float* v = event->data;
+    int n = 3;
+    bool quaternion = false;
+    bool angles = false;
+    bool acceleration = false;
+    switch (type) {
+        case SENSOR_TYPE_GYROSCOPE:
+        case SENSOR_TYPE_GYROSCOPE_LIMITED_AXES:
+        case SENSOR_TYPE_LINEAR_ACCELERATION:
+            if (active) {
+                v[0] = v[1] = v[2] = 0.0f;
+            }
+            return;
+        case SENSOR_TYPE_GYROSCOPE_UNCALIBRATED:
+        case SENSOR_TYPE_GYROSCOPE_LIMITED_AXES_UNCALIBRATED:
+            if (active) {
+                // Uncalibrated rate = true rate + drift; report the drift alone (true rate 0).
+                v[0] = v[3];
+                v[1] = v[4];
+                v[2] = v[5];
+            }
+            return;
+        case SENSOR_TYPE_ROTATION_VECTOR:
+        case SENSOR_TYPE_GAME_ROTATION_VECTOR:
+        case SENSOR_TYPE_GEOMAGNETIC_ROTATION_VECTOR:
+            n = 4;
+            quaternion = true;
+            break;
+        case SENSOR_TYPE_ORIENTATION:
+            angles = true;
+            break;
+        case SENSOR_TYPE_GRAVITY:
+        case SENSOR_TYPE_MAGNETIC_FIELD:
+        case SENSOR_TYPE_MAGNETIC_FIELD_UNCALIBRATED:
+            // Frozen as is (uncalibrated: v[0..2] only, hard-iron bias in v[3..5] untouched).
+            break;
+        default:
+            // Accelerometers, incl. uncalibrated and limited axes (bias and axis flags in v[3..]
+            // stay untouched).
+            acceleration = true;
+            break;
+    }
+
+    auto it = mMikuShakeGuardStates.find(event->sensor);
+    if (it == mMikuShakeGuardStates.end()) {
+        if (!active) {
+            // Sensor started after the window: nothing frozen to release.
+            return;
+        }
+        MikuShakeGuardState state;
+        for (int k = 0; k < n; k++) {
+            state.values[k] = v[k];
+        }
+        if (acceleration) {
+            const float norm = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+            if (norm > 0.5f) {
+                const float scale = 9.80665f / norm;
+                for (int k = 0; k < 3; k++) state.values[k] *= scale;
+            }
+        }
+        state.timestamp = event->timestamp;
+        it = mMikuShakeGuardStates.emplace(event->sensor, state).first;
+    }
+    MikuShakeGuardState& state = it->second;
+
+    if (!active) {
+        constexpr float kReleaseTauSeconds = 0.3f;
+        float dt = (event->timestamp - state.timestamp) * 1e-9f;
+        dt = std::min(std::max(dt, 0.0f), 0.25f);
+        const float alpha = dt / (kReleaseTauSeconds + dt);
+        if (quaternion) {
+            // q and -q are the same rotation; follow the sign closest to the held value.
+            float dot = 0.0f;
+            for (int k = 0; k < 4; k++) dot += state.values[k] * v[k];
+            const float sign = dot < 0.0f ? -1.0f : 1.0f;
+            float norm = 0.0f;
+            for (int k = 0; k < 4; k++) {
+                state.values[k] += alpha * (sign * v[k] - state.values[k]);
+                norm += state.values[k] * state.values[k];
+            }
+            norm = sqrtf(norm);
+            if (norm > 1e-3f) {
+                for (int k = 0; k < 4; k++) state.values[k] /= norm;
+            }
+        } else if (angles) {
+            // Degrees: azimuth [0, 360), pitch [-180, 180), roll [-90, 90].
+            for (int k = 0; k < 3; k++) {
+                float delta = v[k] - state.values[k];
+                delta -= 360.0f * floorf((delta + 180.0f) / 360.0f);
+                float value = state.values[k] + alpha * delta;
+                if (k == 0) {
+                    value -= 360.0f * floorf(value / 360.0f);
+                } else if (k == 1) {
+                    value -= 360.0f * floorf((value + 180.0f) / 360.0f);
+                }
+                state.values[k] = value;
+            }
+        } else {
+            for (int k = 0; k < n; k++) {
+                state.values[k] += alpha * (v[k] - state.values[k]);
+            }
+        }
+    }
+    state.timestamp = event->timestamp;
+    for (int k = 0; k < n; k++) {
+        v[k] = state.values[k];
+    }
+}
+
+} // namespace android

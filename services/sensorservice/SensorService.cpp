@@ -28,6 +28,7 @@
 #include <com_android_frameworks_sensorservice_flags.h>
 #include <cutils/ashmem.h>
 #include <cutils/misc.h>
+#include <cutils/multiuser.h>
 #include <cutils/properties.h>
 #include <frameworks/base/core/proto/android/service/sensor_service.proto.h>
 #include <hardware/sensors.h>
@@ -2249,6 +2250,12 @@ status_t SensorService::enable(const sp<SensorEventConnection>& connection,
         return BAD_VALUE;
     }
 
+    // MikuUI shake guard: a splash ad usually registers its shake listener only once the ad is
+    // on screen, which can be late on a slow cold start. Restart the window from here.
+    if (isMikuShakeGuardSensorType(sensor->getSensor().getType())) {
+        extendMikuShakeGuard(connection->getUid());
+    }
+
     ConnectionSafeAutolock connLock = mConnectionHolder.lock(mLock);
     if (mCurrentOperatingMode != NORMAL &&
         !isInjectionMode(mCurrentOperatingMode) &&
@@ -2852,6 +2859,117 @@ bool SensorService::UidPolicy::isUidActiveLocked(uid_t uid) {
 
 bool SensorService::isUidActive(uid_t uid) {
     return mUidPolicy->isUidActive(uid);
+}
+
+// ---------------------------------------------------------------------------
+// MikuUI shake guard
+
+// After the window, frozen values glide back to the real ones over this long.
+static constexpr nsecs_t kMikuShakeGuardReleaseNs = 1500000000LL;
+// Re-registering motion sensors cannot stretch a window past this, counted from its start.
+static constexpr nsecs_t kMikuShakeGuardMaxNs = 30000000000LL;
+
+// Call with mMikuShakeGuardLock held: drops finished entries and refreshes the fast-path bound.
+void SensorService::updateMikuShakeGuardLatestLocked(nsecs_t now) {
+    nsecs_t latest = 0;
+    for (auto it = mMikuShakeGuards.begin(); it != mMikuShakeGuards.end();) {
+        const nsecs_t end = it->second.deadline + kMikuShakeGuardReleaseNs;
+        if (end <= now) {
+            it = mMikuShakeGuards.erase(it);
+        } else {
+            latest = std::max(latest, end);
+            ++it;
+        }
+    }
+    mMikuShakeGuardLatest.store(latest, std::memory_order_release);
+}
+
+void SensorService::startMikuShakeGuard(uid_t uid, nsecs_t durationNs) {
+    // Never touch the system itself (system_server's orientation listener runs as uid 1000).
+    if (multiuser_get_app_id(uid) < AID_APP_START || durationNs <= 0) {
+        return;
+    }
+    const nsecs_t now = systemTime(SYSTEM_TIME_BOOTTIME);
+    std::lock_guard<std::mutex> lock(mMikuShakeGuardLock);
+    mMikuShakeGuards[uid] = MikuShakeGuardEntry{now, now + durationNs, durationNs};
+    updateMikuShakeGuardLatestLocked(now);
+    ALOGI("MikuShakeGuard: uid %d guarded for %" PRId64 " ms", uid, ns2ms(durationNs));
+}
+
+void SensorService::extendMikuShakeGuard(uid_t uid) {
+    if (mMikuShakeGuardLatest.load(std::memory_order_acquire) == 0) {
+        return;
+    }
+    const nsecs_t now = systemTime(SYSTEM_TIME_BOOTTIME);
+    std::lock_guard<std::mutex> lock(mMikuShakeGuardLock);
+    auto it = mMikuShakeGuards.find(uid);
+    if (it == mMikuShakeGuards.end() || it->second.deadline <= now) {
+        return;
+    }
+    MikuShakeGuardEntry& entry = it->second;
+    const nsecs_t deadline = std::min(now + entry.duration, entry.start + kMikuShakeGuardMaxNs);
+    if (deadline > entry.deadline) {
+        entry.deadline = deadline;
+        updateMikuShakeGuardLatestLocked(now);
+        ALOGI("MikuShakeGuard: uid %d enabled a motion sensor, guarded until +%" PRId64 " ms",
+              uid, ns2ms(deadline - entry.start));
+    }
+}
+
+void SensorService::clearMikuShakeGuard() {
+    std::lock_guard<std::mutex> lock(mMikuShakeGuardLock);
+    mMikuShakeGuards.clear();
+    mMikuShakeGuardLatest.store(0, std::memory_order_release);
+}
+
+SensorService::MikuShakeGuardPhase SensorService::getMikuShakeGuardPhase(uid_t uid,
+                                                                         nsecs_t* deadline) {
+    *deadline = 0;
+    const nsecs_t latest = mMikuShakeGuardLatest.load(std::memory_order_acquire);
+    if (latest == 0 || multiuser_get_app_id(uid) < AID_APP_START) {
+        return MIKU_SHAKE_GUARD_NONE;
+    }
+    const nsecs_t now = systemTime(SYSTEM_TIME_BOOTTIME);
+    if (now >= latest) {
+        return MIKU_SHAKE_GUARD_NONE;
+    }
+    std::lock_guard<std::mutex> lock(mMikuShakeGuardLock);
+    auto it = mMikuShakeGuards.find(uid);
+    if (it == mMikuShakeGuards.end()) {
+        return MIKU_SHAKE_GUARD_NONE;
+    }
+    *deadline = it->second.deadline;
+    if (now < it->second.deadline) {
+        return MIKU_SHAKE_GUARD_ACTIVE;
+    }
+    if (now < it->second.deadline + kMikuShakeGuardReleaseNs) {
+        return MIKU_SHAKE_GUARD_RELEASE;
+    }
+    return MIKU_SHAKE_GUARD_NONE;
+}
+
+bool SensorService::isMikuShakeGuardSensorType(int32_t type) {
+    switch (type) {
+        case SENSOR_TYPE_ACCELEROMETER:
+        case SENSOR_TYPE_MAGNETIC_FIELD:            // a twist about the vertical axis shows here
+        case SENSOR_TYPE_MAGNETIC_FIELD_UNCALIBRATED:
+        case SENSOR_TYPE_ORIENTATION:
+        case SENSOR_TYPE_GYROSCOPE:
+        case SENSOR_TYPE_GRAVITY:
+        case SENSOR_TYPE_LINEAR_ACCELERATION:
+        case SENSOR_TYPE_ROTATION_VECTOR:
+        case SENSOR_TYPE_GAME_ROTATION_VECTOR:
+        case SENSOR_TYPE_GYROSCOPE_UNCALIBRATED:
+        case SENSOR_TYPE_GEOMAGNETIC_ROTATION_VECTOR:
+        case SENSOR_TYPE_ACCELEROMETER_UNCALIBRATED:
+        case SENSOR_TYPE_ACCELEROMETER_LIMITED_AXES:
+        case SENSOR_TYPE_GYROSCOPE_LIMITED_AXES:
+        case SENSOR_TYPE_ACCELEROMETER_LIMITED_AXES_UNCALIBRATED:
+        case SENSOR_TYPE_GYROSCOPE_LIMITED_AXES_UNCALIBRATED:
+            return true;
+        default:
+            return false;
+    }
 }
 
 bool SensorService::isRateCappedBasedOnPermission(const String16& opPackageName) {
