@@ -245,6 +245,19 @@ private:
         GUARDED_BY(mConnectionLock);
     userid_t mUserId;
 
+    // MikuUI shake guard: frozen / gliding values per sensor handle during a guard window.
+    struct MikuShakeGuardState {
+        float values[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        int64_t timestamp = 0;
+    };
+    std::unordered_map<int32_t, MikuShakeGuardState> mMikuShakeGuardStates
+        GUARDED_BY(mConnectionLock);
+    // Deadline of the guard window already logged for this connection.
+    nsecs_t mMikuShakeGuardLoggedDeadline GUARDED_BY(mConnectionLock) = 0;
+    // Rewrites a motion event delivered to this app during its guard window or release phase.
+    void applyMikuShakeGuardLocked(sensors_event_t* event, SensorService::MikuShakeGuardPhase phase,
+                                   nsecs_t deadline) REQUIRES(mConnectionLock);
+
     std::optional<bool> mIsRateCappedBasedOnPermission;
 
     bool isRateCappedBasedOnPermission() {
